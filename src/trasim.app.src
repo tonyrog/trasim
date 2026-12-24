@@ -1,0 +1,9 @@
+{application, trasim,
+ [{description, "Transistor simulator"},
+  {vsn, git},
+  {modules, ["@@MODULES@@"]},
+%%  {mod, {App_app, []}},
+%%  {registered, [App_srv]},
+  {env, []},
+  {applications,[kernel,stdlib,epx,glp]}
+  ]}.
