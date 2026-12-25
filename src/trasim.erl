@@ -20,6 +20,8 @@
 -export([command/3, key_press/2, button_press/2, button_release/2, motion/2]).
 -export([handle_info/2]).
 
+-include_lib("epx/include/epx_menu.hrl").
+
 -type node_id() :: integer().
 -type trans_id() :: integer().
 
@@ -103,6 +105,7 @@
 	 font,                             %% trasim_panel
 	 bar :: integer(),                 %% width of the sidebar
 	 typing = false :: boolean(),      %% keys go to the device
+	 ctrl = false :: boolean(),        %% ctrl is down
 	 drag = none :: none | {number(),number()},
 	 fit = true :: boolean(),          %% fit when the size is known
 	 tick = false :: boolean(),        %% tick is sent
@@ -118,6 +121,7 @@
 -define(MIN_RUN, 20).
 -define(MAX_RUN, 200).
 -define(IDLE_TIME, 100).
+-define(CTRL_C, 3).  %% always to the device
 
 -spec load_cpu(CpuName::string()) -> #cpu{}.
 
@@ -345,21 +349,31 @@ help(S) ->
       end),
     S.
 
-%% The keys are handled in key_press, epxw does nothing
-command(_Sym, _Mod, S) -> {noreply, S}.
+%% The keys are handled in key_press, epxw does nothing. This is called
+%% first, and only epxw knows if ctrl is down when another key is pressed
+command(_Sym, Mod, S) -> {noreply, S#s { ctrl = Mod#keymod.ctrl }}.
 
 key_press({key_press,$\t,_Mod,_Code}, S) ->
     typing(not S#s.typing, S);
-key_press({key_press,Sym,Mod,_Code}, S = #s{typing=true}) when is_integer(Sym) ->
-    Char = case lists:any(fun(M) -> lists:member(M, Mod) end,
-			  [ctrl,ctrl_left,ctrl_right]) of
-	       true -> Sym band 16#1f;
-	       false -> Sym
-	   end,
-    changed(S#s { run = trasim_run:type(Char, S#s.run) });
-key_press({key_press,Sym,_Mod,_Code}, S = #s{typing=false}) ->
-    key(Sym, S);
+key_press({key_press,Sym,_Mod,_Code}, S = #s{typing=Typing}) ->
+    case char(Sym, S#s.ctrl) of
+	?CTRL_C -> type(?CTRL_C, S);
+	none when Typing -> S;
+	Char when Typing -> type(Char, S);
+	_ -> key(Sym, S)
+    end;
 key_press(_, S) -> S.
+
+type(Char, S) ->
+    changed(S#s { run = trasim_run:type(Char, S#s.run) }).
+
+%% ctrl, shift and other special keys are atoms or above 255. With ctrl
+%% some backends send the letter and some the control code
+char(Sym, Ctrl) when is_integer(Sym), Sym < 256 ->
+    if Ctrl -> Sym band 16#1f;
+       true -> Sym
+    end;
+char(_Sym, _Ctrl) -> none.
 
 %% there must be something to type to
 typing(Typing, S) ->

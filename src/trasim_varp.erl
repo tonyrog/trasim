@@ -3,13 +3,17 @@
 %%%
 %%%    trasim_varp:write_circuits("6502", "6502_chip.varp")
 %%%        a circuit for each kind of transistor group
+%%%    trasim_varp:write_system("varp")
+%%%        the chip as a transition system, 6502_system.varp
 %%%    trasim_varp:prove(adc)
 %%%        write 6502_adc.varp and let varp prove it. See specs/0
+%%%    trasim_varp:prove_all()
+%%%        all of them, about the same system
 %%%
-%%%    V(n,t) is node n when the chip has settled for the t:th time after
-%%%    an input was changed, P(n,t) what input pin n is driven to. Time 0
-%%%    is when the opcode is on the data bus. A clock cycle is 3 times:
-%%%    clk0 up, clk0 down and new data on the bus.
+%%%    A step of the system is the chip settling after an input was changed.
+%%%    V(n,t) is node n after step t, P(n,t) what input pin n is driven to.
+%%%    Time 0 is when the opcode is on the data bus. A clock cycle is 3
+%%%    steps: clk0 up, clk0 down and new data on the bus.
 %%%
 %%%    A proof is about the model in trasim_logic, for every state at time
 %%%    0 where the nodes listed in the file (the control logic, about to
@@ -22,7 +26,10 @@
 %%%    new value of the source, or 1 if the source is precharged. R(n,t) is
 %%%    any of these for nodes that are not gates, a gate keeps the old.
 %%%    A latch is a loop of groups, and stays as it was when that is still
-%%%    a solution.
+%%%    a solution. Without knowing the control signals most of the chip is
+%%%    one loop, latches/3 finds those there are in the simulated runs of
+%%%    all instructions in specs/0. The rule is for all of them in every
+%%%    step, and is also compared with the simulation.
 %%%    A node between transistors in series may be changed by a glitch and
 %%%    is always free when it floats, its charge never reaches the gate of
 %%%    a transistor. The model is compared with the simulated runs, and
@@ -31,7 +38,8 @@
 -module(trasim_varp).
 
 -export([write_circuits/2]).
--export([prove/1, prove/2, specs/0]).
+-export([write_system/1]).
+-export([prove/1, prove/2, prove_all/0, prove_all/1, specs/0]).
 -export([check/2]).
 
 -define(SAMPLES, 160).
@@ -169,21 +177,47 @@ prove(Spec) -> prove(Spec, #{}).
 %%   samples => integer()
 -spec prove(atom(), map()) -> {proved | counterexample | unknown, map()}.
 prove(Spec, Opts) ->
-    {Bytes, Effect} = maps:get(Spec, specs()),
+    {ok, M} = model(Opts),
+    prove(Spec, Opts, M).
+
+prove_all() -> prove_all(#{}).
+
+-spec prove_all(map()) -> [{atom(), {proved | counterexample | unknown, map()}}].
+prove_all(Opts) ->
+    {ok, M} = model(Opts),
+    %% each is two varp
+    lists:append([pmap(fun(Spec) -> {Spec, prove(Spec, Opts, M)} end, Part) ||
+		     Part <- parts(maps:keys(specs()), 2)]).
+
+%% circuits in 6502_chip.varp and the system in 6502_system.varp
+write_system(Dir) ->
+    {ok, #{ latches := Latches }} = model(#{ dir => Dir }),
+    {ok, length(Latches)}.
+
+%% The same for every proof. The files are written
+model(Opts) ->
     Cpu = trasim:load_cpu("6502"),
     Names = trasim:cpu_names(Cpu),
-    Runs = simulate(Cpu, Bytes, maps:get(samples, Opts, ?SAMPLES)),
-    {_, Insts} = Circuits = circuits(Cpu),
+    {Circuits, Insts} = circuits(Cpu),
     Comps = trasim_logic:components(trasim_chip:net(Cpu),
 				    [maps:get(P,Names) || P <- ?PINS]),
     Racy = races(Cpu),
-    %% a list for each time from 1
-    Loops = pmap(fun(I) ->
-			 Same = constant([lists:nth(I,States) ||
-					     {States,_,_} <- Runs]),
-			 loops(Comps, maps:from_list([{N,V =:= 1} || {N,V} <- Same]))
-		 end, lists:seq(2, 3*?CYCLES+1)),
-    case maps:keys(differ(Comps, Runs, Racy, Loops)) of
+    Latches = latches(Cpu, Comps, maps:get(samples, Opts, ?SAMPLES)),
+    ByNode = maps:from_list([{N,Name} || {Name,N} <- maps:to_list(Names)]),
+    System = iolist_to_binary(system_text(Insts, Racy, Latches, ByNode)),
+    Dir = maps:get(dir, Opts, "."),
+    ok = file:write_file(filename:join(Dir, "6502_chip.varp"),
+			 circuits_text("6502", Circuits)),
+    ok = file:write_file(filename:join(Dir, "6502_system.varp"), System),
+    {ok, #{ cpu => Cpu, comps => Comps, racy => Racy, latches => Latches,
+	    system => System }}.
+
+prove(Spec, Opts, #{ cpu := Cpu, comps := Comps, racy := Racy,
+		     latches := Latches, system := System }) ->
+    {Bytes, Effect} = maps:get(Spec, specs()),
+    Runs = simulate(Cpu, Bytes, maps:get(samples, Opts, ?SAMPLES)),
+    case maps:keys(differ(Comps, Runs, Racy,
+			  lists:duplicate(3*?CYCLES, Latches))) of
 	[] -> ok;
 	Missed -> error({model_differs_from_simulation, Missed})
     end,
@@ -192,20 +226,21 @@ prove(Spec, Opts) ->
     Goal = maps:get(goal, Opts, goal(Bytes, Effect, Changed)),
     Dir = maps:get(dir, Opts, "."),
     Base = filename:join(Dir, "6502_"++atom_to_list(Spec)),
-    Text = proof_text(Spec, Bytes, Circuits, Racy, Loops, Names, Runs, T),
+    Text = proof_text(Spec, Bytes, System, trasim:cpu_names(Cpu), Runs, T),
     ok = file:write_file(Base++".varp", [Text, "\n!(", Goal, ")\n"]),
     ok = file:write_file(Base++"_holds.varp", [Text, "\n(", Goal, ")\n"]),
     Info = #{ file => Base++".varp", time => T, runs => length(Runs),
-	      racy => maps:size(Racy), instances => length(Insts) },
+	      latches => length(Latches) },
     %% the second is to see that the assumptions are not a contradiction
-    case list_to_tuple(pmap(fun varp/1, [Base++".varp", Base++"_holds.varp"])) of
+    case list_to_tuple(pmap(fun(File) -> varp(Dir, File) end,
+			    [Base++".varp", Base++"_holds.varp"])) of
 	{unsat, sat} -> {proved, Info};
 	{sat, _} -> {counterexample, Info};
 	Other -> {unknown, Info#{ varp => Other }}
     end.
 
-varp(File) ->
-    Cmd = lists:concat(["varp --timeout ", ?VARP_TIMEOUT,
+varp(Dir, File) ->
+    Cmd = lists:concat(["varp --lib '", Dir, "' --timeout ", ?VARP_TIMEOUT,
 			" --print dimacs sat bj '", File, "'"]),
     Out = os:cmd(Cmd),
     case re:run(Out, "^% ([0-9]+)\\s*$", [multiline,{capture,[1],list}]) of
@@ -306,7 +341,7 @@ check(Steps, Seed) ->
     C = trasim_chip:new(Cpu, #{ program => rand:bytes(65530),
 				start => 16#200 + rand:uniform(16#f000) }),
     Bad = check(Steps, C, trasim_chip:sim(C), Comps,
-		{races(Cpu),loops(Comps, #{})}, #{}),
+		{races(Cpu),latches(Cpu, Comps, ?SAMPLES)}, #{}),
     lists:sort(maps:keys(Bad)).
 
 check(0, _C, _Sim, _Comps, _Racy, Bad) -> Bad;
@@ -377,6 +412,22 @@ loops(Comps, Const) ->
     [{lists:sort(L), [element(I,Tuple) ||
 			 I <- lists:usort([maps:get(N,Of) || N <- L])]} ||
 	L <- Loops].
+
+%% The loops at any time in the simulated runs of any instruction, where the
+%% nodes that are the same in all runs of it have that value
+latches(Cpu, Comps, Samples) ->
+    lists:usort(
+      lists:append(
+	[begin
+	     Runs = simulate(Cpu, Bytes, Samples),
+	     lists:append(
+	       pmap(fun(I) ->
+			    Same = constant([lists:nth(I,States) ||
+						{States,_,_} <- Runs]),
+			    loops(Comps, maps:from_list([{N,V =:= 1} ||
+							    {N,V} <- Same]))
+		    end, lists:seq(2, 3*?CYCLES+1)))
+	 end || {Bytes,_} <- maps:values(specs())])).
 
 %% The gates that each node depends on, U when the node is not known if
 %% U is not, as the values in Const are only what they should be
@@ -506,7 +557,7 @@ differ_(_, _, [], _Racy, _Loops, Acc) ->
 finish_time(Bytes) ->
     3*max(2,length(Bytes)) + 3.
 
-proof_text(Spec, Bytes, {Circuits,Insts}, Racy, Loops, Names, Runs, T) ->
+proof_text(Spec, Bytes, System, Names, Runs, T) ->
     Node = fun(Name) -> maps:get(Name, Names) end,
     ByNode = maps:from_list([{N,Name} || {Name,N} <- maps:to_list(Names)]),
     {AllStates, AllPins, _} = lists:unzip3(Runs),
@@ -520,38 +571,13 @@ proof_text(Spec, Bytes, {Circuits,Insts}, Racy, Loops, Names, Runs, T) ->
     PinIds = [{P,Node(P)} || P <- ?PINS],
     Operand = lists:member(operand, Bytes),
     Fetch = 3*max(2,length(Bytes)),
-    Latches = [{At,K,Ns} || {At,Ls} <- lists:enumerate(lists:sublist(Loops, T)),
-			    {K,{Ns,_}} <- lists:enumerate(Ls)],
-    Floats = maps:from_list([{N,true} || {_,Ins,_} <- Insts, {old,N} <- Ins]),
-    [circuits_text("6502", Circuits),
+    ["import \"6502_chip.varp\";\n\n"
      "declare M:8, PC:16, ADDR1:16, ADDR2:16, DIFF:8;\n",
      [["declare ",atom_to_list(R),"0:8, ",atom_to_list(R),"1:8;\n"] ||
 	 {R,_} <- regs()],
-     "\n// ", atom_to_list(Spec), ": every group at every time\n\n",
-     [instance(I, Racy, T, ByNode) || I <- Insts],
-     "\n// latches, groups that control each other. W is what the groups\n"
-     "// would be if the others in the loop had not changed\n",
-     [[loop_instance(I, Racy, At, K, maps:from_keys(Ns,true)) ||
-	  I = {_,_,Outs} <- Insts, Outs -- Ns =/= Outs] || {At,K,Ns} <- Latches],
-     "\n// a latch stays when it can\n",
-     [["((",
-       lists:join(" && ", [io_lib:format("(W(~w,~w,~w) <-> V(~w,~w))",
-					 [N,At,K,N,At-1]) || N <- Ns]), ") -> (",
-       lists:join(" && ", [io_lib:format("(V(~w,~w) <-> V(~w,~w))",
-					 [N,At,N,At-1]) || N <- Ns]), ")) &&\n"] ||
-	 {At,K,Ns} <- Latches],
-     "\n// a node that is cut off may get another value than it had\n",
-     [["([A t=0..", integer_to_list(T), "] ((",
-       lists:join(" || ", [io_lib:format("R(~w,t) <-> V(~w,t-1))",[N,N]) |
-			   [io_lib:format("(V(~w,t-1) && !V(~w,t) && ~s)",
-					  [G,G,case M of
-						   true -> io_lib:format("R(~w,t)",[N]);
-						   false -> io_lib:format("!R(~w,t)",[N]);
-						   _ -> io_lib:format("(R(~w,t) <-> V(~w,t))",[N,M])
-					       end]) ||
-			       {G,M} <- Gates]]), ")) &&\n"] ||
-	 {N,Gates} <- lists:sort(maps:to_list(Racy)), Gates =/= always,
-	 is_map_key(N, Floats)],
+     "\n// the same in all proofs, 6502_system.varp\n", System,
+     "\n// ", atom_to_list(Spec), "\n\n",
+     "chip_init(0) && ([A s=1..", integer_to_list(T), "] chip_next(s)) &&\n",
      "\n// input pins, up(1) and down(2). The data bus is free where it\n"
      "// was not the same in all runs\n",
      [begin
@@ -589,30 +615,68 @@ bits_text(Var, Prefix, N, T, Names) ->
 		   [Var,K,maps:get(list_to_atom(lists:concat([Prefix,K])),Names),T])
      || K <- lists:seq(0,N-1)] ++ "\n".
 
-instance({Name,Ins,Outs}, Racy, T, ByNode) ->
-    Args = [case In of
-		{old,N} when is_map_key(N,Racy) -> io_lib:format("R(~w,t)",[N]);
-		{old,N} -> io_lib:format("V(~w,t-1)",[N]);
-		{pin,N} -> io_lib:format("P(~w,t)",[N]);
-		N -> io_lib:format("V(~w,t)",[N])
-	    end || In <- Ins ++ Outs],
-    Comment = [atom_to_list(maps:get(N,ByNode)) ||
-		  N <- Outs, is_map_key(N,ByNode)],
-    [io_lib:format("[A t=0..~w] ~s(", [T,Name]), lists:join(", ",Args), ");",
-     if Comment =:= [] -> "";
-	true -> [" // ", lists:join(" ",Comment)]
-     end, "\n"].
+%%
+%% The chip as a system. Q is what a node was before time 0, R a node
+%% that lost a race, W(n,k) what n would be if the others in latch k had
+%% not changed
+%%
+system_text(Insts, Racy, Latches0, ByNode) ->
+    Latches = [{K,Ns} || {K,{Ns,_}} <- lists:enumerate(Latches0)],
+    Floats = maps:from_list([{N,true} || {_,Ins,_} <- Insts, {old,N} <- Ins]),
+    ["system chip {\n"
+     "    state V(n,time);\n"
+     "    input P(n,time), Q(n,time), R(n,time), W(n,k,time);\n"
+     "\n    // every group\n",
+     [[item("init", call(I, Racy, "Q", "V", #{}, fun(N) -> f("V",N) end)),
+       item("next", call(I, Racy, "V", "'V", #{}, fun(N) -> f("'V",N) end)),
+       comment(I, ByNode)] || I <- Insts],
+     "\n    // latches, groups that control each other\n",
+     [[item("next", call(I, Racy, "V", "'V", maps:from_keys(Ns,true),
+			 fun(N) -> io_lib:format("W(~w,~w)", [N,K]) end)) ||
+	  I = {_,_,Outs} <- Insts, Outs -- Ns =/= Outs] || {K,Ns} <- Latches],
+     "\n    // a latch stays when it can\n",
+     [item("next",
+	   ["(", lists:join(" && ", [io_lib:format("(W(~w,~w) <-> V(~w))",
+						   [N,K,N]) || N <- Ns]),
+	    ") -> (",
+	    lists:join(" && ", [io_lib:format("('V(~w) <-> V(~w))", [N,N]) ||
+				   N <- Ns]), ")"]) || {K,Ns} <- Latches],
+     "\n    // a node that is cut off may get another value than it had\n",
+     [item("next",
+	   ["(", lists:join(" || ", [io_lib:format("(R(~w) <-> V(~w))",[N,N]) |
+				     [lost(N, GM) || GM <- Gates]]), ")"]) ||
+	 {N,Gates} <- lists:sort(maps:to_list(Racy)), Gates =/= always,
+	 is_map_key(N, Floats)],
+     "}\n"].
 
-loop_instance({Name,Ins,Outs}, Racy, T, K, InLoop) ->
-    F = fun(Atom, N, At) -> io_lib:format("~s(~w,~w)", [Atom,N,At]) end,
+lost(N, {G,M}) ->
+    io_lib:format("(V(~w) && !'V(~w) && ~s)",
+		  [G,G,case M of
+			   true -> f("R",N);
+			   false -> ["!",f("R",N)];
+			   _ -> io_lib:format("(R(~w) <-> 'V(~w))",[N,M])
+		       end]).
+
+item(Key, Text) -> ["    ", Key, " ", Text, ";\n"].
+
+f(Name, N) -> [Name, "(", integer_to_list(N), ")"].
+
+comment({_,_,Outs}, ByNode) ->
+    case [atom_to_list(maps:get(N,ByNode)) || N <- Outs, is_map_key(N,ByNode)] of
+	[] -> "";
+	Names -> ["    // ", lists:join(" ", Names), "\n"]
+    end.
+
+%% nodes in InLoop are taken as they were
+call({Name,Ins,Outs}, Racy, Old, New, InLoop, Out) ->
     Args = [case In of
-		{old,N} when is_map_key(N,Racy) -> F("R", N, T);
-		{old,N} -> F("V", N, T-1);
-		{pin,N} -> F("P", N, T);
-		N when is_map_key(N,InLoop) -> F("V", N, T-1);
-		N -> F("V", N, T)
-	    end || In <- Ins] ++ [io_lib:format("W(~w,~w,~w)",[N,T,K]) || N <- Outs],
-    [Name, "(", lists:join(", ",Args), ");\n"].
+		{old,N} when is_map_key(N,Racy) -> f("R", N);
+		{old,N} -> f(Old, N);
+		{pin,N} -> f("P", N);
+		N when is_map_key(N,InLoop) -> f("V", N);
+		N -> f(New, N)
+	    end || In <- Ins] ++ [Out(N) || N <- Outs],
+    [Name, "(", lists:join(", ",Args), ")"].
 
 %% nodes with the same value in all states
 constant([S|Ss]) ->

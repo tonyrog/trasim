@@ -64,15 +64,15 @@ state(C, Run) ->
 pairs([A,B|L]) -> [A++B|pairs(L)];
 pairs(L) -> L.
 
+%% always the same height, or what is below moves with the stack
 stack(C) ->
-    L = trasim_chip:stack(C, 2*?STACK),
-    [[{?LABEL,"stack"}] |
-     case L of
-	 [] -> [[{?OFF,"empty"}]];
-	 _ ->
-	     pairs([[{?LABEL,hex(A,16)++" "},{?TEXT,string:pad(hex(D,8),6)}] ||
-		       {A,D} <- L])
-     end].
+    Lines = case trasim_chip:stack(C, 2*?STACK) of
+		[] -> [[{?OFF,"empty"}]];
+		L -> pairs([[{?LABEL,hex(A,16)++" "},
+			     {?TEXT,string:pad(hex(D,8),6)}] || {A,D} <- L])
+	    end,
+    [[{?LABEL,"stack"}] | Lines] ++
+	lists:duplicate(?STACK - length(Lines), []).
 
 screen(Pixels, F=#{w := W, h := H}, X, Y, {Cols,Rows,Lines}, Typing) ->
     Y1 = lines(Pixels, F, X, Y,

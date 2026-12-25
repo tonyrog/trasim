@@ -9,7 +9,8 @@
 %%%    Args: #{ keyin => PC }  only show a key to a read made with this
 %%%    program counter. Basic looks for a key while a program runs and
 %%%    stops if there is one, with keyin set to where it reads its input
-%%%    one can type ahead. ctrl-C is shown to all.
+%%%    one can type ahead. ctrl-C is shown to all and drops what is typed
+%%%    ahead.
 %%% @end
 -module(trasim_apple1).
 
@@ -71,6 +72,8 @@ keep(Lines) -> lists:sublist(Lines, ?ROWS-1).
 key($\n, S) -> key($\r, S);
 key($\b, S) -> key($_, S);
 key(127, S) -> key($_, S);
+%% not after what is typed ahead, a running program never reads that
+key(?CTRL_C, S) -> S#s { keys = [?CTRL_C], polls = 0 };
 key(C, S) when C < 128 -> S#s { keys = S#s.keys ++ [upper(C)], polls = 0 };
 key(_, S) -> S.
 
